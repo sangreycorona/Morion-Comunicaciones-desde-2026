@@ -5,6 +5,7 @@ import shutil
 import subprocess
 from pathlib import Path
 from dataclasses import dataclass
+from typing import Optional
 
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QFont, QColor, QTextCursor
@@ -24,6 +25,10 @@ from PyQt5.QtWidgets import (
     QComboBox,
     QProgressBar,
     QGraphicsDropShadowEffect,
+    QTabWidget,
+    QGroupBox,
+    QRadioButton,
+    QButtonGroup,
 )
 
 
@@ -66,74 +71,167 @@ class UploadConfig:
     username: str
 
 
+@dataclass
+class UpdateConfig:
+    folder: str
+    branch: str
+    commit_message: str
+    add_all: bool
+    token: str
+    username: str
+    repo_url: Optional[str] = None
+
+
 class Worker(QThread):
     log_signal = pyqtSignal(str, str)
     progress_signal = pyqtSignal(int)
     status_signal = pyqtSignal(str)
     done_signal = pyqtSignal(bool, str)
 
-    def __init__(self, config: UploadConfig, git_cmd: str):
+    def __init__(self, git_cmd: str):
         super().__init__()
-        self.config = config
         self.git_cmd = git_cmd
+        self.config = None
+        self.update_config = None
+        self.mode = "upload"  # 'upload' or 'update'
 
     def run(self):
         try:
-            folder = Path(self.config.folder).resolve()
-
-            if not folder.exists() or not folder.is_dir():
-                raise RuntimeError("La carpeta seleccionada no existe o no es válida.")
-
-            if not self.config.repo_url.strip():
-                raise RuntimeError("Debes escribir la URL del repositorio GitHub.")
-
-            self._step(3, "Validando carpeta")
-            self._log(f"Carpeta: {folder}")
-
-            git_dir = folder / ".git"
-            if not git_dir.exists():
-                if self.config.init_if_needed:
-                    self._step(10, "Inicializando repositorio Git")
-                    self._run_git(["init"], folder, "Inicializando Git")
-                else:
-                    raise RuntimeError("La carpeta no tiene .git. Activa 'Inicializar Git si no existe'.")
-
-            self._step(18, "Creando archivos opcionales")
-            self._create_optional_files(folder)
-
-            if self.config.add_all:
-                self._step(30, "Agregando archivos")
-                self._run_git(["add", "."], folder, "Agregando archivos al repositorio")
-
-            self._step(42, "Verificando cambios")
-            if self._has_changes(folder):
-                self._step(52, "Creando commit")
-                self._run_git(
-                    ["commit", "-m", self.config.commit_message],
-                    folder,
-                    f'Creando commit: "{self.config.commit_message}"'
-                )
+            if self.mode == "upload":
+                self._run_upload()
             else:
-                self._log("No hay cambios para commitear.", "warning")
-
-            if self.config.set_main_branch:
-                self._step(64, "Configurando rama")
-                self._run_git(
-                    ["branch", "-M", self.config.branch],
-                    folder,
-                    f"Configurando rama principal: {self.config.branch}"
-                )
-
-            self._step(74, "Configurando remote")
-            self._configure_remote(folder)
-
-            self._step(88, "Enviando a GitHub")
-            self._push(folder)
-
-            self._step(100, "Finalizado")
-            self.done_signal.emit(True, "Proyecto subido correctamente a GitHub.")
+                self._run_update()
         except Exception as e:
             self.done_signal.emit(False, str(e))
+
+    def _run_upload(self):
+        config = self.config
+        folder = Path(config.folder).resolve()
+
+        if not folder.exists() or not folder.is_dir():
+            raise RuntimeError("La carpeta seleccionada no existe o no es válida.")
+
+        if not config.repo_url.strip():
+            raise RuntimeError("Debes escribir la URL del repositorio GitHub.")
+
+        self._step(3, "Validando carpeta")
+        self._log(f"Carpeta: {folder}")
+
+        git_dir = folder / ".git"
+        if not git_dir.exists():
+            if config.init_if_needed:
+                self._step(10, "Inicializando repositorio Git")
+                self._run_git(["init"], folder, "Inicializando Git")
+            else:
+                raise RuntimeError("La carpeta no tiene .git. Activa 'Inicializar Git si no existe'.")
+
+        self._step(18, "Creando archivos opcionales")
+        self._create_optional_files(folder)
+
+        if config.add_all:
+            self._step(30, "Agregando archivos")
+            self._run_git(["add", "."], folder, "Agregando archivos al repositorio")
+
+        self._step(42, "Verificando cambios")
+        if self._has_changes(folder):
+            self._step(52, "Creando commit")
+            self._run_git(
+                ["commit", "-m", config.commit_message],
+                folder,
+                f'Creando commit: "{config.commit_message}"'
+            )
+        else:
+            self._log("No hay cambios para commitear.", "warning")
+
+        if config.set_main_branch:
+            self._step(64, "Configurando rama")
+            self._run_git(
+                ["branch", "-M", config.branch],
+                folder,
+                f"Configurando rama principal: {config.branch}"
+            )
+
+        self._step(74, "Configurando remote")
+        self._configure_remote(folder, config.repo_url)
+
+        self._step(88, "Enviando a GitHub")
+        self._push(folder, config.repo_url, config.branch, config.token, config.username)
+
+        self._step(100, "Finalizado")
+        self.done_signal.emit(True, "Proyecto subido correctamente a GitHub.")
+
+    def _run_update(self):
+        config = self.update_config
+        folder = Path(config.folder).resolve()
+
+        if not folder.exists() or not folder.is_dir():
+            raise RuntimeError("La carpeta seleccionada no existe o no es válida.")
+
+        self._step(5, "Validando repositorio Git")
+        git_dir = folder / ".git"
+        if not git_dir.exists():
+            raise RuntimeError("La carpeta no tiene un repositorio Git inicializado.")
+
+        self._log(f"Carpeta: {folder}")
+
+        # Obtener URL del remote si no se proporcionó
+        repo_url = config.repo_url
+        if not repo_url:
+            repo_url = self._get_remote_url(folder)
+            if not repo_url:
+                raise RuntimeError("No se pudo obtener la URL del remote. Especifica la URL manualmente.")
+            self._log(f"URL detectada: {repo_url}", "info")
+
+        self._step(15, "Verificando rama actual")
+        current_branch = self._get_current_branch(folder)
+        if current_branch != config.branch:
+            self._log(f"Cambiando de {current_branch} a {config.branch}", "warning")
+            self._run_git(["checkout", config.branch], folder, f"Cambiando a rama {config.branch}")
+
+        if config.add_all:
+            self._step(30, "Agregando archivos modificados")
+            self._run_git(["add", "."], folder, "Agregando archivos al repositorio")
+
+        self._step(50, "Verificando cambios")
+        if self._has_changes(folder):
+            self._step(65, "Creando commit")
+            self._run_git(
+                ["commit", "-m", config.commit_message],
+                folder,
+                f'Creando commit: "{config.commit_message}"'
+            )
+        else:
+            self._log("No hay cambios para commitear.", "warning")
+            self._step(80, "No hay cambios")
+            self._step(100, "Finalizado")
+            self.done_signal.emit(True, "No hay cambios para subir.")
+            return
+
+        self._step(80, "Enviando cambios a GitHub")
+        self._push(folder, repo_url, config.branch, config.token, config.username)
+
+        self._step(100, "Finalizado")
+        self.done_signal.emit(True, "Cambios subidos correctamente a GitHub.")
+
+    def _get_remote_url(self, folder: Path) -> Optional[str]:
+        try:
+            remotes = self._run_git(["remote", "-v"], folder, capture=True)
+            for line in remotes.splitlines():
+                if "origin" in line and "(push)" in line:
+                    # Extraer URL: origin  https://... (push)
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return parts[1]
+            return None
+        except Exception:
+            return None
+
+    def _get_current_branch(self, folder: Path) -> str:
+        try:
+            result = self._run_git(["branch", "--show-current"], folder, capture=True)
+            return result.strip()
+        except Exception:
+            return "main"
 
     def _step(self, value: int, text: str):
         self.progress_signal.emit(value)
@@ -144,9 +242,10 @@ class Worker(QThread):
         self.log_signal.emit(text, level)
 
     def _mask(self, text: str) -> str:
-        token = self.config.token.strip()
-        if token:
-            text = text.replace(token, "********")
+        if self.config and self.config.token.strip():
+            text = text.replace(self.config.token, "********")
+        if self.update_config and self.update_config.token.strip():
+            text = text.replace(self.update_config.token, "********")
         return text
 
     def _run_git(self, args, cwd: Path, desc: str = "", capture=False, ignore_error=False):
@@ -188,8 +287,7 @@ class Worker(QThread):
         result = self._run_git(["status", "--porcelain"], folder, capture=True)
         return bool(result.strip())
 
-    def _configure_remote(self, folder: Path):
-        repo_url = self.config.repo_url.strip()
+    def _configure_remote(self, folder: Path, repo_url: str):
         if not repo_url:
             raise RuntimeError("La URL del repositorio está vacía.")
 
@@ -213,19 +311,16 @@ class Worker(QThread):
                 "Agregando remote origin"
             )
 
-    def _push(self, folder: Path):
-        repo_url = self.config.repo_url.strip()
-        branch = self.config.branch.strip() or "main"
-        token = self.config.token.strip()
-        username = self.config.username.strip() or "x-access-token"
-
+    def _push(self, folder: Path, repo_url: str, branch: str, token: str, username: str):
         push_target = "origin"
+        branch = branch.strip() or "main"
 
         if token:
             if not repo_url.lower().startswith("https://"):
                 raise RuntimeError("El token solo funciona con repositorios HTTPS.")
             clean = repo_url.replace("https://", "", 1)
-            push_target = f"https://{username}:{token}@{clean}"
+            user = username.strip() or "x-access-token"
+            push_target = f"https://{user}:{token}@{clean}"
             self._log("Usando autenticación temporal con token.", "warning")
 
         self._run_git(
@@ -235,7 +330,9 @@ class Worker(QThread):
         )
 
     def _create_optional_files(self, folder: Path):
-        if self.config.create_readme:
+        config = self.config
+
+        if config.create_readme:
             readme = folder / "README.md"
             if not readme.exists():
                 readme.write_text(
@@ -246,7 +343,7 @@ class Worker(QThread):
             else:
                 self._log("README.md ya existe.", "warning")
 
-        if self.config.create_gitignore:
+        if config.create_gitignore:
             gitignore = folder / ".gitignore"
             if not gitignore.exists():
                 gitignore.write_text(
@@ -269,14 +366,14 @@ class Worker(QThread):
             else:
                 self._log(".gitignore ya existe.", "warning")
 
-        if self.config.create_license:
+        if config.create_license:
             license_file = folder / "LICENSE"
             if not license_file.exists():
                 license_file.write_text(
-                    self._license_text(self.config.license_name),
+                    self._license_text(config.license_name),
                     encoding="utf-8"
                 )
-                self._log(f"LICENSE creada ({self.config.license_name}).", "success")
+                self._log(f"LICENSE creada ({config.license_name}).", "success")
             else:
                 self._log("LICENSE ya existe.", "warning")
 
@@ -326,10 +423,9 @@ class GitHubUploader(QWidget):
         self.worker = None
         self.git_cmd = None
         self.setWindowTitle(APP_TITLE)
-        self.resize(1060, 820)
+        self.resize(1100, 850)
         self._build_ui()
         self._apply_styles()
-        self.folder_input.setText(str(Path.cwd()))
         self._detect_git_on_start()
 
     def _build_ui(self):
@@ -337,12 +433,13 @@ class GitHubUploader(QWidget):
         root.setContentsMargins(24, 24, 24, 24)
         root.setSpacing(16)
 
-        title = QLabel("Sube tu proyecto a GitHub en minutos")
+        # Header
+        title = QLabel("GitHub Uploader Pro")
         title.setObjectName("title")
 
         subtitle = QLabel(
-            "Selecciona la carpeta, pega la URL del repositorio y pulsa Subir proyecto. "
-            "Muestra progreso real, consola en vivo y detecta Git automáticamente."
+            "Sube tu proyecto a GitHub o actualiza cambios existentes con un solo clic. "
+            "Progreso en tiempo real y consola interactiva."
         )
         subtitle.setWordWrap(True)
         subtitle.setObjectName("subtitle")
@@ -354,14 +451,64 @@ class GitHubUploader(QWidget):
         self.git_status.setObjectName("gitStatus")
         root.addWidget(self.git_status)
 
+        # Main Card
         card = Card()
         card_layout = QVBoxLayout(card)
         card_layout.setContentsMargins(24, 24, 24, 24)
         card_layout.setSpacing(14)
 
-        folder_label = QLabel("Carpeta del proyecto")
+        # Tab Widget
+        self.tab_widget = QTabWidget()
+        self.tab_widget.setObjectName("mainTabs")
+
+        # Pestaña SUBIR
+        upload_tab = self._create_upload_tab()
+        self.tab_widget.addTab(upload_tab, "🚀 Subir Proyecto")
+
+        # Pestaña ACTUALIZAR
+        update_tab = self._create_update_tab()
+        self.tab_widget.addTab(update_tab, "🔄 Actualizar Cambios")
+
+        card_layout.addWidget(self.tab_widget)
+
+        # Status and Progress (compartidos)
+        self.status_label = QLabel("Esperando...")
+        self.status_label.setObjectName("statusLabel")
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setFormat("%p%")
+
+        self.run_btn = QPushButton("Subir proyecto")
+        self.run_btn.setObjectName("primaryButton")
+        self.run_btn.clicked.connect(self.start_upload)
+
+        self.log_output = QTextEdit()
+        self.log_output.setReadOnly(True)
+        self.log_output.setMinimumHeight(280)
+
+        card_layout.addWidget(self.status_label)
+        card_layout.addWidget(self.progress)
+        card_layout.addWidget(self.run_btn)
+        card_layout.addWidget(QLabel("📋 Consola de comandos"))
+        card_layout.addWidget(self.log_output)
+
+        root.addWidget(card)
+
+        # Conectar cambio de pestaña
+        self.tab_widget.currentChanged.connect(self.on_tab_changed)
+
+    def _create_upload_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setSpacing(14)
+
+        # Carpeta
+        folder_label = QLabel("📁 Carpeta del proyecto")
         self.folder_input = QLineEdit()
         self.folder_input.setPlaceholderText("Ej: C:/MiProyecto")
+        self.folder_input.setText(str(Path.cwd()))
         browse_btn = QPushButton("Elegir carpeta")
         browse_btn.clicked.connect(self.choose_folder)
 
@@ -369,16 +516,19 @@ class GitHubUploader(QWidget):
         folder_row.addWidget(self.folder_input, 1)
         folder_row.addWidget(browse_btn)
 
-        repo_label = QLabel("URL del repositorio GitHub")
+        # Repo URL
+        repo_label = QLabel("🔗 URL del repositorio GitHub")
         self.repo_input = QLineEdit()
         self.repo_input.setPlaceholderText("https://github.com/usuario/repositorio.git")
 
+        # Rama y commit
         branch_row = QHBoxLayout()
         self.branch_input = QLineEdit("main")
         self.commit_input = QLineEdit("first commit")
-        branch_row.addWidget(self._labeled_widget("Rama", self.branch_input), 1)
-        branch_row.addWidget(self._labeled_widget("Mensaje del commit", self.commit_input), 2)
+        branch_row.addWidget(self._labeled_widget("🌿 Rama", self.branch_input), 1)
+        branch_row.addWidget(self._labeled_widget("✏️ Mensaje del commit", self.commit_input), 2)
 
+        # Opciones
         self.init_check = QCheckBox("Inicializar Git si no existe")
         self.init_check.setChecked(True)
 
@@ -405,6 +555,7 @@ class GitHubUploader(QWidget):
         license_row.addWidget(self.license_combo)
         license_row.addStretch(1)
 
+        # Autenticación
         self.user_input = QLineEdit()
         self.user_input.setPlaceholderText("Usuario GitHub opcional")
 
@@ -413,44 +564,96 @@ class GitHubUploader(QWidget):
         self.token_input.setPlaceholderText("Token PAT opcional")
 
         auth_row = QHBoxLayout()
-        auth_row.addWidget(self._labeled_widget("Usuario", self.user_input))
-        auth_row.addWidget(self._labeled_widget("Token / PAT", self.token_input))
+        auth_row.addWidget(self._labeled_widget("👤 Usuario", self.user_input))
+        auth_row.addWidget(self._labeled_widget("🔑 Token / PAT", self.token_input))
 
-        self.status_label = QLabel("Esperando...")
-        self.status_label.setObjectName("statusLabel")
+        # Agregar todo
+        layout.addWidget(folder_label)
+        layout.addLayout(folder_row)
+        layout.addWidget(repo_label)
+        layout.addWidget(self.repo_input)
+        layout.addLayout(branch_row)
+        layout.addWidget(self.init_check)
+        layout.addWidget(self.add_all_check)
+        layout.addWidget(self.main_branch_check)
+        layout.addWidget(self.readme_check)
+        layout.addWidget(self.gitignore_check)
+        layout.addLayout(license_row)
+        layout.addLayout(auth_row)
+        layout.addStretch()
 
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 100)
-        self.progress.setValue(0)
-        self.progress.setFormat("%p%")
+        return tab
 
-        self.run_btn = QPushButton("Subir proyecto")
-        self.run_btn.setObjectName("primaryButton")
-        self.run_btn.clicked.connect(self.start_upload)
+    def _create_update_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setSpacing(14)
 
-        self.log_output = QTextEdit()
-        self.log_output.setReadOnly(True)
-        self.log_output.setMinimumHeight(280)
+        # Carpeta
+        folder_label = QLabel("📁 Carpeta del proyecto")
+        self.update_folder_input = QLineEdit()
+        self.update_folder_input.setPlaceholderText("Ej: C:/MiProyecto")
+        self.update_folder_input.setText(str(Path.cwd()))
+        browse_btn = QPushButton("Elegir carpeta")
+        browse_btn.clicked.connect(self.choose_update_folder)
 
-        card_layout.addWidget(folder_label)
-        card_layout.addLayout(folder_row)
-        card_layout.addWidget(repo_label)
-        card_layout.addWidget(self.repo_input)
-        card_layout.addLayout(branch_row)
-        card_layout.addWidget(self.init_check)
-        card_layout.addWidget(self.add_all_check)
-        card_layout.addWidget(self.main_branch_check)
-        card_layout.addWidget(self.readme_check)
-        card_layout.addWidget(self.gitignore_check)
-        card_layout.addLayout(license_row)
-        card_layout.addLayout(auth_row)
-        card_layout.addWidget(self.status_label)
-        card_layout.addWidget(self.progress)
-        card_layout.addWidget(self.run_btn)
-        card_layout.addWidget(QLabel("Consola"))
-        card_layout.addWidget(self.log_output)
+        folder_row = QHBoxLayout()
+        folder_row.addWidget(self.update_folder_input, 1)
+        folder_row.addWidget(browse_btn)
 
-        root.addWidget(card)
+        # URL (opcional)
+        repo_label = QLabel("🔗 URL del repositorio (opcional - se detecta automáticamente)")
+        self.update_repo_input = QLineEdit()
+        self.update_repo_input.setPlaceholderText("https://github.com/usuario/repositorio.git (dejar vacío para detectar)")
+
+        # Rama y commit
+        branch_row = QHBoxLayout()
+        self.update_branch_input = QLineEdit("main")
+        self.update_commit_input = QLineEdit("update: cambios realizados")
+        branch_row.addWidget(self._labeled_widget("🌿 Rama", self.update_branch_input), 1)
+        branch_row.addWidget(self._labeled_widget("✏️ Mensaje del commit", self.update_commit_input), 2)
+
+        # Opciones
+        self.update_add_all_check = QCheckBox("Agregar todos los archivos modificados")
+        self.update_add_all_check.setChecked(True)
+
+        # Autenticación
+        self.update_user_input = QLineEdit()
+        self.update_user_input.setPlaceholderText("Usuario GitHub opcional")
+
+        self.update_token_input = QLineEdit()
+        self.update_token_input.setEchoMode(QLineEdit.Password)
+        self.update_token_input.setPlaceholderText("Token PAT opcional")
+
+        auth_row = QHBoxLayout()
+        auth_row.addWidget(self._labeled_widget("👤 Usuario", self.update_user_input))
+        auth_row.addWidget(self._labeled_widget("🔑 Token / PAT", self.update_token_input))
+
+        # Info adicional
+        info_group = QGroupBox("ℹ️ Información")
+        info_layout = QVBoxLayout(info_group)
+        info_label = QLabel(
+            "• Esta pestaña actualiza un repositorio ya existente.\n"
+            "• Hace add, commit y push de los cambios nuevos.\n"
+            "• La URL se detecta automáticamente del remote 'origin'.\n"
+            "• Puedes especificar una URL diferente si lo deseas."
+        )
+        info_label.setWordWrap(True)
+        info_label.setStyleSheet("color: #9ca3af; font-size: 12px;")
+        info_layout.addWidget(info_label)
+
+        # Agregar todo
+        layout.addWidget(folder_label)
+        layout.addLayout(folder_row)
+        layout.addWidget(repo_label)
+        layout.addWidget(self.update_repo_input)
+        layout.addLayout(branch_row)
+        layout.addWidget(self.update_add_all_check)
+        layout.addLayout(auth_row)
+        layout.addWidget(info_group)
+        layout.addStretch()
+
+        return tab
 
     def _labeled_widget(self, label_text, widget):
         box = QVBoxLayout()
@@ -474,7 +677,7 @@ class GitHubUploader(QWidget):
                 font-size: 14px;
             }
             QLabel#title {
-                font-size: 30px;
+                font-size: 32px;
                 font-weight: 800;
                 color: #ffffff;
             }
@@ -572,16 +775,51 @@ class GitHubUploader(QWidget):
                 background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
                     stop:0 #22c55e, stop:1 #3b82f6);
             }
+            QTabWidget::pane {
+                background: transparent;
+                border: none;
+            }
+            QTabBar::tab {
+                background: #1e293b;
+                color: #94a3b8;
+                padding: 10px 24px;
+                margin-right: 6px;
+                border-top-left-radius: 12px;
+                border-top-right-radius: 12px;
+                font-weight: 600;
+                font-size: 13px;
+            }
+            QTabBar::tab:selected {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+                    stop:0 #2563eb, stop:1 #7c3aed);
+                color: white;
+            }
+            QTabBar::tab:hover:!selected {
+                background: #334155;
+                color: #e2e8f0;
+            }
+            QGroupBox {
+                border: 1px solid #334155;
+                border-radius: 12px;
+                margin-top: 12px;
+                padding-top: 12px;
+                font-weight: 600;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                left: 16px;
+                padding: 0 8px;
+            }
             """
         )
 
     def _detect_git_on_start(self):
         self.git_cmd = get_git_executable()
         if self.git_cmd:
-            self.git_status.setText(f"Git detectado: {self.git_cmd}")
+            self.git_status.setText(f"✅ Git detectado: {self.git_cmd}")
             self.git_status.setStyleSheet("color: #4ade80; font-weight: 700;")
         else:
-            self.git_status.setText("Git no detectado")
+            self.git_status.setText("❌ Git no detectado - Instala Git para continuar")
             self.git_status.setStyleSheet("color: #f87171; font-weight: 700;")
 
     def choose_folder(self):
@@ -592,6 +830,15 @@ class GitHubUploader(QWidget):
         )
         if selected:
             self.folder_input.setText(selected)
+
+    def choose_update_folder(self):
+        selected = QFileDialog.getExistingDirectory(
+            self,
+            "Selecciona la carpeta del proyecto",
+            self.update_folder_input.text() or str(Path.cwd())
+        )
+        if selected:
+            self.update_folder_input.setText(selected)
 
     def _append_log(self, text: str, level: str = "info"):
         colors = {
@@ -642,10 +889,24 @@ class GitHubUploader(QWidget):
             )
             return False
 
+    def on_tab_changed(self, index):
+        if index == 0:
+            self.run_btn.setText("🚀 Subir proyecto")
+        else:
+            self.run_btn.setText("🔄 Actualizar cambios")
+
     def start_upload(self):
         if not self._check_git_installed():
             return
 
+        current_tab = self.tab_widget.currentIndex()
+
+        if current_tab == 0:
+            self._start_upload_tab()
+        else:
+            self._start_update_tab()
+
+    def _start_upload_tab(self):
         config = UploadConfig(
             folder=self.folder_input.text().strip(),
             repo_url=self.repo_input.text().strip(),
@@ -684,12 +945,48 @@ class GitHubUploader(QWidget):
                 return
 
         self.progress.setValue(0)
-        self.status_label.setText("Iniciando...")
+        self.status_label.setText("Iniciando subida...")
         self.log_output.clear()
         self.run_btn.setEnabled(False)
-        self._append_log("Proceso iniciado.", "info")
+        self._append_log("=== INICIO DE SUBIDA DE PROYECTO ===", "info")
 
-        self.worker = Worker(config, self.git_cmd)
+        self.worker = Worker(self.git_cmd)
+        self.worker.config = config
+        self.worker.mode = "upload"
+        self.worker.log_signal.connect(self._append_log)
+        self.worker.progress_signal.connect(self.progress.setValue)
+        self.worker.status_signal.connect(self.status_label.setText)
+        self.worker.done_signal.connect(self.on_done)
+        self.worker.start()
+
+    def _start_update_tab(self):
+        config = UpdateConfig(
+            folder=self.update_folder_input.text().strip(),
+            branch=self.update_branch_input.text().strip() or "main",
+            commit_message=self.update_commit_input.text().strip() or "update: cambios realizados",
+            add_all=self.update_add_all_check.isChecked(),
+            token=self.update_token_input.text().strip(),
+            username=self.update_user_input.text().strip(),
+            repo_url=self.update_repo_input.text().strip() or None,
+        )
+
+        if not config.folder:
+            QMessageBox.warning(self, "Falta la carpeta", "Selecciona la carpeta del proyecto.")
+            return
+
+        if not Path(config.folder).exists():
+            QMessageBox.warning(self, "Carpeta inválida", "La carpeta indicada no existe.")
+            return
+
+        self.progress.setValue(0)
+        self.status_label.setText("Iniciando actualización...")
+        self.log_output.clear()
+        self.run_btn.setEnabled(False)
+        self._append_log("=== INICIO DE ACTUALIZACIÓN ===", "info")
+
+        self.worker = Worker(self.git_cmd)
+        self.worker.update_config = config
+        self.worker.mode = "update"
         self.worker.log_signal.connect(self._append_log)
         self.worker.progress_signal.connect(self.progress.setValue)
         self.worker.status_signal.connect(self.status_label.setText)
@@ -699,11 +996,11 @@ class GitHubUploader(QWidget):
     def on_done(self, success: bool, message: str):
         self.run_btn.setEnabled(True)
         if success:
-            self.status_label.setText("Completado")
+            self.status_label.setText("✅ Completado")
             self._append_log(message, "success")
             QMessageBox.information(self, "Éxito", message)
         else:
-            self.status_label.setText("Error")
+            self.status_label.setText("❌ Error")
             self._append_log(message, "error")
             QMessageBox.critical(self, "Error", message)
 
